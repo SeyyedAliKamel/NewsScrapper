@@ -235,7 +235,7 @@ A **candle** is a summary of a price over a fixed period (for example 15 minutes
 
 An outcome is only stored once its horizon has passed. Articles with no price data nearby are skipped.
 
-Results are saved in the `outcomes` table. **Outcomes are not tagged with a symbol.** Fake and real outcomes would mix, so clear them before switching price sources (see below).
+Results are saved in the `outcomes` table, tagged with the price `symbol` (so real and fake outcomes remain isolated). Articles with no price data nearby are skipped.
 
 ### Using your own prices
 
@@ -347,14 +347,14 @@ It prints the exact database file, row counts for each table, your market settin
 - [x] Analyze the link between news timing and later price moves (`label`, `predict`, `backtest`).
 - [x] Local web UI and `doctor` diagnostics.
 - [x] Fake prices for pipeline testing.
+- [x] Tag outcomes with the price symbol so fake and real data cannot mix.
 
 ### Pending
 
-- [ ] Run the full pipeline on real prices and tune settings (`min_similarity`, `cluster_similarity`, topic terms) using `backtest`.
-- [ ] Tag outcomes with the price symbol so fake and real data cannot mix.
+- [ ] Tune settings (`min_similarity`, `cluster_similarity`, topic terms) using `backtest` on larger real price histories.
 - [ ] Fake prices that react to the news, to test that the predictor can find a planted signal.
-- [ ] Test and fix the Tehran Times and BBC Persian feed URLs.
-- [ ] Add reliable Persian-language news feeds.
+- [ ] Fix the Tehran Times feed URL or replace with working Iranian English feed (BBC Persian verified working).
+- [ ] Add more reliable Persian-language news feeds (Tejarat News added; expand to others).
 - [ ] Detect duplicate stories across Persian and English.
 - [ ] Determine price direction per asset (a rising dollar does not mean a rising rial).
 - [ ] Write unit tests.
