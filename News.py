@@ -7,6 +7,7 @@
   python News.py label                                            price at news time + up/down after +1h/+6h/+24h
   python News.py predict [--hours 24]                             compare today's news with labeled history
   python News.py backtest [--horizon H]                           does the predictor beat the base rate?
+  python News.py tune [--market M] [--apply]                      grid-search predictor hyperparameters
   python News.py export [--show-merges]                           scored + labeled data -> output/news_labeled.csv
   python News.py update                                           collect + bodies + label + predict
   python News.py probe                                            show the raw price-candle response
@@ -19,7 +20,7 @@ import argparse
 import sys
 from datetime import datetime
 
-from analysis import backtest, doctor, export, predict, top
+from analysis import backtest, doctor, export, predict, top, tune
 from common import load_config, open_db, rescore
 from data import (collect, fake_prices, fetch_live_rates, import_candles, label, probe,
                   scrape_bodies)
@@ -56,6 +57,9 @@ def main():
     bt = sub.add_parser("backtest")
     bt.add_argument("--horizon", type=int)
     bt.add_argument("--market", choices=["all", "dollar", "gold", "btc"], default="all")
+    tn = sub.add_parser("tune")
+    tn.add_argument("--market", choices=["all", "dollar", "gold", "btc"], default="all")
+    tn.add_argument("--apply", action="store_true", help="save best parameters to config.json")
     ex = sub.add_parser("export")
     ex.add_argument("--show-merges", action="store_true")
     ui = sub.add_parser("ui")
@@ -117,6 +121,8 @@ def main():
         predict(db, cfg, a.hours, market=getattr(a, "market", "all"))
     elif a.cmd == "backtest":
         backtest(db, cfg, a.horizon, market=getattr(a, "market", "all"))
+    elif a.cmd == "tune":
+        tune(db, cfg, market=getattr(a, "market", "all"), apply_best=a.apply)
     elif a.cmd == "export":
         export(db, cfg, a.show_merges)
     elif a.cmd == "update":

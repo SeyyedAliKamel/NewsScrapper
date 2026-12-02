@@ -252,8 +252,8 @@ def get_market_prediction(db, cfg, symbol="BTCIRT", hours=72):
             if c:
                 v, i = max(c, key=lambda x: x[0]["weight"])
                 votes.append((v, i, st, v["weight"] * (st["score"] if p["use_scores"] else 1.0)))
-        if votes:
-            W = sum(x[3] for x in votes)
+        W = sum(x[3] for x in votes) if votes else 0
+        if votes and W > 0:
             pct = sum(x[3] * x[0]["pct"] for x in votes) / W
             up = sum(x[3] * x[0]["up"] for x in votes) / W
             dn = sum(x[3] * x[0]["down"] for x in votes) / W
@@ -485,8 +485,14 @@ def top(db, cfg, hours, n, show_merges=False):
 
 def export(db, cfg, show_merges=False):
     hs = cfg["horizons_hours"]
-    outcomes = load_outcomes(db)
-    price0 = dict(db.execute("SELECT article_id, price0 FROM outcomes"))
+    mkts = cfg.get("markets", {})
+    by_art_sym = {}
+    price0_sym = {}
+    for a, s, h, p0, pct, d in db.execute(
+        "SELECT article_id, symbol, horizon, price0, pct, direction FROM outcomes"
+    ):
+        by_art_sym.setdefault((a, s), {})[h] = (pct, d)
+        price0_sym[(a, s)] = p0
     stories, notes = annotate(all_rows(db, cfg), cfg)
     cols = (["score", "base_score", "relevant", "repeat_type", "publisher", "title", "url",
              "relevancy", "source_score", "buzz", "matched", "direction", "repeat",
@@ -500,6 +506,14 @@ def export(db, cfg, show_merges=False):
         w.writerow(cols)
         for st in sorted(stories, key=lambda s: -s["score"]):
             r = st["best"]
+            aid = r["id"]
+            tags = [t for t in (r["market_tag"] or "").split("|") if t in mkts]
+            cand_syms = [mkts[t]["symbol"] for t in tags] + [v["symbol"] for v in mkts.values()]
+            chosen_sym = next((s for s in cand_syms if (aid, s) in by_art_sym), None)
+            if chosen_sym is None:
+                chosen_sym = next((s for (a2, s) in by_art_sym if a2 == aid), None)
+            art_outs = by_art_sym.get((aid, chosen_sym), {}) if chosen_sym else {}
+            p0_val = price0_sym.get((aid, chosen_sym), "") if chosen_sym else ""
             ev_utc = r["event_utc"] if "event_utc" in r.keys() else ""
             ev_clue = r["event_clue"] if "event_clue" in r.keys() else ""
             ev_lag = r["event_lag_hours"] if "event_lag_hours" in r.keys() else ""
@@ -508,9 +522,9 @@ def export(db, cfg, show_merges=False):
                    r["buzz"], r["matched"], r["direction"], st["repeat"], st["repeat_sources"],
                    st["also"], st["editions"], r["published_utc"],
                    ev_utc, ev_clue, ev_lag,
-                   r["body_status"], price0.get(r["id"], "")]
+                   r["body_status"], p0_val]
             for h in hs:
-                o = outcomes.get((r["id"], h))
+                o = art_outs.get(h)
                 row += [round(o[0], 3), o[1]] if o else ["", ""]
             w.writerow(row + [r["summary"], r["body"]])
     print(f"exported {len(stories)} stories to {EXPORT_FILE}")
@@ -557,3 +571,68 @@ def doctor(db, cfg):
         print(f"[✓] Pipeline healthy! All {len(mkts)} markets loaded and ready for `predict`, `backtest`, and `top`.")
     else:
         print(f"[*] {healthy}/{len(mkts)} markets labeled. Run `python News.py label` to update outcomes.")
+
+
+# ---------------------------------------------------------------------- tune
+
+def tune(db, cfg, market="all", apply_best=False):
+    """Grid-search predictor hyperparameters against leak-free historical backtest."""
+    import copy
+    import itertools
+    import json
+    from common import CONFIG_FILE
+
+    grid = list(itertools.product(
+        [0.15, 0.20, 0.25, 0.30],  # min_similarity
+        [5, 8, 12],                # k
+        [2, 3, 4],                 # title_weight
+        [2, 3],                    # min_matches
+    ))
+    scored = []
+    for min_sim, k, tw, mm in grid:
+        tcfg = copy.deepcopy(cfg)
+        tcfg["predict"]["min_similarity"] = min_sim
+        tcfg["predict"]["k"] = k
+        tcfg["predict"]["title_weight"] = tw
+        tcfg["predict"]["min_matches"] = mm
+        res = get_backtest_stats(db, tcfg, market=market)
+        total_calls = 0
+        weighted_acc = 0.0
+        weighted_base = 0.0
+        for m in res:
+            for hz in m["horizons"].values():
+                c = hz["calls"]
+                if c > 0:
+                    total_calls += c
+                    weighted_acc += hz["accuracy"] * c
+                    weighted_base += hz["base_rate"] * c
+        if total_calls == 0:
+            continue
+        avg_acc = weighted_acc / total_calls
+        avg_base = weighted_base / total_calls
+        edge = avg_acc - avg_base
+        scored.append((edge, avg_acc, total_calls, avg_base, min_sim, k, tw, mm))
+
+    if not scored:
+        print("tune: not enough labeled samples to evaluate any parameter combination.")
+        return
+
+    # Prefer combinations with >= 10 calls, then highest edge and accuracy
+    scored.sort(key=lambda x: (x[2] >= 10, round(x[0], 2), round(x[1], 2), x[2]), reverse=True)
+    print(f"=== Hyperparameter Tuning ({market}, {len(scored)} valid combos) ===")
+    for rank, (edge, acc, calls, base, min_sim, k, tw, mm) in enumerate(scored[:5], 1):
+        print(f"  #{rank}: edge {edge:+.1f}% | acc {acc:.1f}% vs base {base:.1f}% ({calls} calls) "
+              f"[min_sim={min_sim}, k={k}, title_weight={tw}, min_matches={mm}]")
+
+    best = scored[0]
+    if apply_best:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            raw = json.load(f)
+        raw.setdefault("predict", {})
+        raw["predict"]["min_similarity"] = best[4]
+        raw["predict"]["k"] = best[5]
+        raw["predict"]["title_weight"] = best[6]
+        raw["predict"]["min_matches"] = best[7]
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(raw, f, indent=2, ensure_ascii=False)
+        print(f"\n[✓] Applied best parameters to {CONFIG_FILE}.")

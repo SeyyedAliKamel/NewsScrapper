@@ -466,7 +466,7 @@ def label(db, cfg, market_filter=None):
         # Articles for this market (or general macro)
         rows = db.execute(
             "SELECT id,ts,event_ts FROM articles WHERE relevant=1 AND ts IS NOT NULL AND "
-            "(market_tag LIKE '%' || ? || '%' OR market_tag='macro' OR market_tag='')",
+            "('|' || COALESCE(market_tag, '') || '|' LIKE '%|' || ? || '|%' OR market_tag='macro' OR market_tag='' OR market_tag IS NULL)",
             (m_key,)).fetchall()
         if not rows:
             continue
@@ -479,7 +479,8 @@ def label(db, cfg, market_filter=None):
             ensure_candles(db, cfg, min_ts, now, symbol=daily_sym, res="D", provider="tgju", indicator=ind)
             
         P = Prices(db, cfg, symbol=sym, res=res)
-        if not P.ts:
+        P_daily = Prices(db, cfg, symbol=daily_sym, res="D") if daily_sym else None
+        if not P.ts and (not P_daily or not P_daily.ts):
             print(f"label [{m_key}]: no candles available for {sym}.")
             continue
 
@@ -487,15 +488,17 @@ def label(db, cfg, market_filter=None):
         added = 0
         for r in rows:
             effective_ts = r["event_ts"] if r["event_ts"] else r["ts"]
-            p0 = P.at(effective_ts)
-            if p0 is None:
-                continue
+            p0_15 = P.at(effective_ts) if P.ts else None
             for h in cfg["horizons_hours"]:
                 t1 = effective_ts + h * 3600
-                if (r["id"], h) in done or t1 > now - P.res:
+                if (r["id"], h) in done:
                     continue
-                p1 = P.at(t1)
-                if p1 is None:
+                p0, p1 = p0_15, (P.at(t1) if (P.ts and t1 <= now - P.res) else None)
+                if (p0 is None or p0 <= 0 or p1 is None) and P_daily and P_daily.ts and h >= 24:
+                    if t1 <= now - P_daily.res:
+                        p0 = P_daily.at(effective_ts)
+                        p1 = P_daily.at(t1)
+                if p0 is None or p0 <= 0 or p1 is None:
                     continue
                 pct = (p1 - p0) / p0 * 100
                 d = "up" if pct > flat else "down" if pct < -flat else "flat"

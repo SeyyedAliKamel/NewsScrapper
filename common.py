@@ -333,7 +333,7 @@ STOPWORDS = [
     "از", "به", "در", "با", "که", "را", "این", "آن", "و", "برای", "تا", "بر", "هم", "می",
     "شد", "شده", "است", "بود", "خواهد", "یک", "هر", "نیز", "اما", "یا", "پس",
 ]
-SYNONYMS = {  # canonical word -> word prefixes that count as the same thing
+SYNONYMS = {  # canonical word -> single-word prefixes that count as the same thing
     "fall": ["fall", "fell", "drop", "plung", "plummet", "slump", "tumbl", "slid", "sink", "sank",
              "crash", "declin", "weaken", "slip", "کاهش", "سقوط", "ریزش", "افت"],
     "rise": ["rise", "rising", "rose", "surg", "soar", "jump", "climb", "rall", "spik", "gain",
@@ -342,9 +342,22 @@ SYNONYMS = {  # canonical word -> word prefixes that count as the same thing
     "rial": ["rial", "toman", "ریال", "تومان"],
     "iran": ["iran", "tehran", "ایران", "تهران"],
     "gold": ["gold", "bullion", "طلا"],
-    "coin": ["coin", "سکه"],
-    "crypto": ["crypto", "bitcoin", "btc", "tether", "usdt", "رمزارز", "تتر"],
+    "coin": ["coin", "sekkeh", "سکه"],
+    "crypto": ["crypto", "bitcoin", "btc", "tether", "usdt", "رمزارز", "تتر", "بیتکوین"],
     "price": ["price", "rate", "قیمت", "نرخ"],
+    "inflation": ["inflat", "cpi", "تورم", "گرانی"],
+    "sanction": ["sanction", "embargo", "تحریم"],
+    "oil": ["oil", "crude", "brent", "opec", "نفت", "اوپک"],
+    "fed": ["fed", "fomc", "powell", "فدرال"],
+    "interest": ["interest", "بهره"],
+    "central": ["central", "cbi", "مرکزی"],
+    "bank": ["bank", "بانک"],
+    "war": ["war", "conflict", "attack", "strike", "escalat", "جنگ", "حمله", "درگیری", "تنش"],
+    "deal": ["deal", "agreement", "talks", "negotiat", "توافق", "مذاکره", "برجام"],
+    "ounce": ["ounce", "xau", "اونس", "انس"],
+    "record": ["record", "historic", "رکورد", "تاریخی"],
+    "market": ["market", "exchange", "بازار", "صرافی"],
+    "stock": ["stock", "bourse", "بورس"],
 }
 
 
@@ -395,8 +408,9 @@ NEW_COLS = {"score": "REAL", "relevancy": "REAL", "source_score": "REAL", "buzz"
 
 def open_db():
     os.makedirs(os.path.dirname(DB_FILE) or ".", exist_ok=True)
-    db = sqlite3.connect(DB_FILE)
+    db = sqlite3.connect(DB_FILE, timeout=15.0)
     db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
     db.executescript(SCHEMA)
     have = {r[1] for r in db.execute("PRAGMA table_info(articles)")}
     for col, typ in NEW_COLS.items():  # upgrade databases made by the earlier version
@@ -449,20 +463,50 @@ def detect_markets(text, cfg):
     return "|".join(hits) if hits else "macro"
 
 
+MACRO_TRIGGERS = [
+    "federal reserve", "fomc", "fed rate", "interest rate", "us inflation", "cpi",
+    "opec", "oil shock", "crude oil", "gold ounce", "middle east",
+    "فدرال رزرو", "نرخ بهره", "اونس جهانی", "طلای جهانی", "اوپک",
+]
+
+RECAP_RE = re.compile(
+    r"(?:جدول|چند شد|قیمت لحظه ای|نرخ لحظه ای|پیش بینی قیمت|"
+    r"قیمت (?:دلار|طلا|سکه|ارز) امروز|نرخ (?:دلار|طلا|سکه|ارز) امروز|"
+    r"(?:price|rate)s? today)"
+)
+
+RIAL_UP_RE = re.compile(
+    r"\b(?:rial|toman)\s+(?:rise|rises|rising|rose|gain|gains|strengthen|strengthens|rebound|recover)"
+    r"|(?:ریال|تومان)\s+(?:تقویت|گران|رشد|صعود)"
+)
+RIAL_DOWN_RE = re.compile(
+    r"\b(?:rial|toman)\s+(?:fall|falls|falling|fell|drop|drops|slump|weaken|weakens|sink|sank|crash|tumble|hit\w*\s+(?:a\s+)?(?:record\s+)?low)"
+    r"|(?:ریال|تومان)\s+(?:افت|سقوط|ریزش|ارزان|تضعیف)"
+)
+
+
 def score_article(title, summary, publisher, iran_local, cfg, force_relevant=None, pub_dt=None, body=None):
     t = cfg["topic"]
     blob = f"{title} {summary}".lower()
+    norm_blob = normalize(blob)
     asset_terms = t["asset"] + t["crypto"]
     has_iran = iran_local or bool(find_hits(blob, t["iran"], True))
     asset_hits = find_hits(blob, asset_terms, True)
     in_title = bool(find_hits(title.lower(), asset_terms, True))
-    relevant = has_iran and (in_title or len(asset_hits) >= 2)
+    macro_hits = find_hits(blob, MACRO_TRIGGERS, True)
+    is_macro = bool(macro_hits) and (in_title or len(asset_hits) >= 1 or len(macro_hits) >= 2)
+    relevant = (has_iran and (in_title or len(asset_hits) >= 2)) or is_macro
     if force_relevant is not None:
         relevant = bool(force_relevant)
     up, down = len(find_hits(blob, t["up"])), len(find_hits(blob, t["down"]))
     movement = min(up + down, 2) / 2
-    relevancy = (0.3 + 0.3 * min(len(asset_hits), 3) / 3 + 0.2 * movement
-                 + (0.2 if in_title else 0.0)) if relevant else 0.0
+    if relevant:
+        if has_iran:
+            relevancy = 0.3 + 0.3 * min(len(asset_hits), 3) / 3 + 0.2 * movement + (0.2 if in_title else 0.0)
+        else:
+            relevancy = 0.35 + 0.25 * min(len(macro_hits) + len(asset_hits), 3) / 3 + 0.15 * movement
+    else:
+        relevancy = 0.0
     trust, pub = cfg["default_trust"], (publisher or "").lower()
     for name, value in cfg["source_trust"].items():
         if name.lower() in pub:
@@ -473,13 +517,21 @@ def score_article(title, summary, publisher, iran_local, cfg, force_relevant=Non
     total = (w["relevancy"] * relevancy + w["source"] * trust + w["buzz"] * buzz) / sum(w.values())
     if not relevant:
         total *= cfg["irrelevant_penalty"]
-    direction = "up" if up > down else "down" if down > up else ("mixed" if up else "")
     norm = normalize(title)
+    if RECAP_RE.search(norm):
+        total *= cfg.get("recap_penalty", 0.35)
+    # Subject-aware direction: Rial/Toman strengthening means USD/Gold/BTC in IRT goes down (and vice versa)
+    if RIAL_UP_RE.search(norm_blob) and not RIAL_DOWN_RE.search(norm_blob):
+        direction = "down"
+    elif RIAL_DOWN_RE.search(norm_blob) and not RIAL_UP_RE.search(norm_blob):
+        direction = "up"
+    else:
+        direction = "up" if up > down else "down" if down > up else ("mixed" if up else "")
     series_key, had_date = make_template(norm)
     ev_ts, ev_utc, ev_clue, ev_lag = extract_event_time(f"{title} {summary} {body or ''}", pub_dt, iran_local)
     return {"score": round(total, 3), "relevant": int(relevant), "relevancy": round(relevancy, 3),
             "source_score": round(trust, 3), "buzz": round(buzz, 3),
-            "direction": direction if relevant else "", "matched": "|".join(asset_hits),
+            "direction": direction if relevant else "", "matched": "|".join(asset_hits or macro_hits),
             "title_key": norm, "series_key": series_key, "had_date": had_date, "market_tag": detect_markets(f"{title} {summary}", cfg),
             "event_ts": ev_ts, "event_utc": ev_utc, "event_clue": ev_clue, "event_lag_hours": ev_lag}
 

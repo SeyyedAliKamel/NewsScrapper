@@ -12,11 +12,11 @@
   "flat_pct": 0.1,
   "scrape_delay": 1.5,
   "predict": {
-    "min_similarity": 0.25,
-    "k": 8,
-    "min_matches": 3,
+    "min_similarity": 0.2,
+    "k": 5,
+    "min_matches": 2,
     "cluster_similarity": 0.6,
-    "title_weight": 3,
+    "title_weight": 4,
     "body_chars": 3000,
     "use_scores": true
   },

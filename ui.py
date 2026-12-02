@@ -59,10 +59,27 @@ def _dispatch(name, db, cfg, a):
         print(f"unknown command: {name}")
 
 
+def _q_int(q, key, default):
+    try:
+        v = q.get(key, [None])[0]
+        return int(v) if v not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _q_float(q, key, default):
+    try:
+        v = q.get(key, [None])[0]
+        return float(v) if v not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
+
+
 def run_job(name, args):
     if not LOCK.acquire(blocking=False):
         return "Another job is still running. Wait for it to finish."
     buf = io.StringIO()
+    db = None
     try:
         with contextlib.redirect_stdout(buf):
             try:
@@ -75,29 +92,34 @@ def run_job(name, args):
             except Exception:
                 traceback.print_exc(file=buf)
     finally:
+        if db is not None:
+            db.close()
         LOCK.release()
     return buf.getvalue().strip() or "(done, nothing to report)"
 
 
 def api_stats():
     cfg, db = load_config(), open_db()
-    one = lambda q, *p: db.execute(q, p).fetchone()[0]
-    mkts = cfg.get("markets", {})
-    mkt_info = {}
-    for k, v in mkts.items():
-        sym = v["symbol"]
-        c_cnt = one("SELECT COUNT(*) FROM candles WHERE symbol=?", sym)
-        o_cnt = one("SELECT COUNT(*) FROM outcomes WHERE symbol=?", sym)
-        mkt_info[k] = {"name": v["name"], "symbol": sym, "candles": c_cnt, "outcomes": o_cnt}
-    return {
-        "articles": one("SELECT COUNT(*) FROM articles"),
-        "relevant": one("SELECT COUNT(*) FROM articles WHERE relevant=1"),
-        "bodies": one("SELECT COUNT(*) FROM articles WHERE body_status='ok'"),
-        "events": one("SELECT COUNT(*) FROM articles WHERE event_ts IS NOT NULL"),
-        "outcomes": one("SELECT COUNT(*) FROM outcomes"),
-        "markets": mkt_info,
-        "horizons": cfg["horizons_hours"],
-    }
+    try:
+        one = lambda q, *p: db.execute(q, p).fetchone()[0]
+        mkts = cfg.get("markets", {})
+        mkt_info = {}
+        for k, v in mkts.items():
+            sym = v["symbol"]
+            c_cnt = one("SELECT COUNT(*) FROM candles WHERE symbol=?", sym)
+            o_cnt = one("SELECT COUNT(*) FROM outcomes WHERE symbol=?", sym)
+            mkt_info[k] = {"name": v["name"], "symbol": sym, "candles": c_cnt, "outcomes": o_cnt}
+        return {
+            "articles": one("SELECT COUNT(*) FROM articles"),
+            "relevant": one("SELECT COUNT(*) FROM articles WHERE relevant=1"),
+            "bodies": one("SELECT COUNT(*) FROM articles WHERE body_status='ok'"),
+            "events": one("SELECT COUNT(*) FROM articles WHERE event_ts IS NOT NULL"),
+            "outcomes": one("SELECT COUNT(*) FROM outcomes"),
+            "markets": mkt_info,
+            "horizons": cfg["horizons_hours"],
+        }
+    finally:
+        db.close()
 
 
 def api_ticker():
@@ -106,230 +128,269 @@ def api_ticker():
 
 def api_prediction(q):
     sym = q.get("symbol", ["BTCIRT"])[0]
-    hours = float(q.get("hours", ["72"])[0])
+    hours = _q_float(q, "hours", 72.0)
     cfg, db = load_config(), open_db()
-    return get_market_prediction(db, cfg, sym, hours)
+    try:
+        return get_market_prediction(db, cfg, sym, hours)
+    finally:
+        db.close()
 
 
 def api_predict_view(q):
-    hours = float(q.get("hours", ["72"])[0])
+    hours = _q_float(q, "hours", 72.0)
     mkt = q.get("market", ["all"])[0]
     cfg, db = load_config(), open_db()
-    return get_all_market_predictions(db, cfg, hours=hours, market=mkt)
+    try:
+        return get_all_market_predictions(db, cfg, hours=hours, market=mkt)
+    finally:
+        db.close()
 
 
 def api_backtest_view(q):
     mkt = q.get("market", ["all"])[0]
-    h = int(q.get("horizon", [0])[0]) or None
+    h = _q_int(q, "horizon", 0) or None
     cfg, db = load_config(), open_db()
-    return get_backtest_stats(db, cfg, market=mkt, horizon=h)
+    try:
+        return get_backtest_stats(db, cfg, market=mkt, horizon=h)
+    finally:
+        db.close()
 
 
 def api_database(q):
     cfg, db = load_config(), open_db()
-    page = max(1, int(q.get("page", ["1"])[0]))
-    page_size = min(200, max(10, int(q.get("page_size", ["25"])[0])))
-    search_q = q.get("q", [""])[0].strip()
-    mkt = q.get("market", ["all"])[0]
-    rel_only = q.get("relevant", ["0"])[0] in ("1", "true")
-    event_only = q.get("event_only", ["0"])[0] in ("1", "true")
-    has_body = q.get("has_body", ["0"])[0] in ("1", "true")
-    sort_col = q.get("sort_col", ["ts"])[0]
-    sort_dir = q.get("sort_dir", ["desc"])[0]
+    try:
+        page = max(1, _q_int(q, "page", 1))
+        page_size = min(2000, max(10, _q_int(q, "page_size", 25)))
+        search_q = q.get("q", [""])[0].strip()
+        mkt = q.get("market", ["all"])[0]
+        rel_only = q.get("relevant", ["0"])[0] in ("1", "true")
+        event_only = q.get("event_only", ["0"])[0] in ("1", "true")
+        has_body = q.get("has_body", ["0"])[0] in ("1", "true")
+        sort_col = q.get("sort_col", ["ts"])[0]
+        sort_dir = q.get("sort_dir", ["desc"])[0]
 
-    where = []
-    params = []
+        where = []
+        params = []
 
-    if search_q:
-        where.append("(title LIKE ? OR summary LIKE ? OR publisher LIKE ?)")
-        term = f"%{search_q}%"
-        params.extend([term, term, term])
+        if search_q:
+            where.append("(title LIKE ? OR summary LIKE ? OR publisher LIKE ?)")
+            term = f"%{search_q}%"
+            params.extend([term, term, term])
 
-    if mkt != "all":
-        where.append("(market_tag LIKE ? OR market_tag='macro' OR market_tag='')")
-        params.append(f"%{mkt}%")
+        if mkt != "all":
+            where.append("('|' || COALESCE(market_tag, '') || '|' LIKE '%|' || ? || '|%' OR market_tag='macro' OR market_tag='' OR market_tag IS NULL)")
+            params.append(mkt)
 
-    if rel_only:
-        where.append("relevant=1")
+        if rel_only:
+            where.append("relevant=1")
 
-    if event_only:
-        where.append("event_ts IS NOT NULL")
+        if event_only:
+            where.append("event_ts IS NOT NULL")
 
-    if has_body:
-        where.append("body_status='ok'")
+        if has_body:
+            where.append("body_status='ok'")
 
-    where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+        where_sql = ("WHERE " + " AND ".join(where)) if where else ""
 
-    total = db.execute(f"SELECT COUNT(*) FROM articles {where_sql}", params).fetchone()[0]
+        total = db.execute(f"SELECT COUNT(*) FROM articles {where_sql}", params).fetchone()[0]
 
-    valid_cols = {"id", "published_utc", "ts", "score", "relevancy", "source_score", "buzz", "publisher", "title", "market_tag", "event_lag_hours"}
-    col = sort_col if sort_col in valid_cols else "ts"
-    direction = "ASC" if str(sort_dir).lower() == "asc" else "DESC"
+        valid_cols = {"id", "published_utc", "ts", "score", "relevancy", "source_score", "buzz", "publisher", "title", "market_tag", "event_lag_hours"}
+        col = sort_col if sort_col in valid_cols else "ts"
+        direction = "ASC" if str(sort_dir).lower() == "asc" else "DESC"
 
-    offset = (page - 1) * page_size
-    query = f"""
-        SELECT id, url, publisher, title, summary, published_utc, ts, relevant, score, relevancy, source_score, buzz,
-               direction, market_tag, event_ts, event_utc, event_clue, event_lag_hours, body_status, length(body) as body_len
-        FROM articles
-        {where_sql}
-        ORDER BY {col} {direction} NULLS LAST
-        LIMIT ? OFFSET ?
-    """
-    rows = db.execute(query, params + [page_size, offset]).fetchall()
+        offset = (page - 1) * page_size
+        query = f"""
+            SELECT id, url, publisher, title, summary, published_utc, ts, relevant, score, relevancy, source_score, buzz,
+                   direction, market_tag, event_ts, event_utc, event_clue, event_lag_hours, body_status, length(body) as body_len
+            FROM articles
+            {where_sql}
+            ORDER BY {col} {direction} NULLS LAST
+            LIMIT ? OFFSET ?
+        """
+        rows = db.execute(query, params + [page_size, offset]).fetchall()
 
-    art_ids = [r["id"] for r in rows]
-    outcomes = {}
-    if art_ids:
-        placeholders = ",".join("?" * len(art_ids))
-        out_rows = db.execute(
-            f"SELECT article_id, symbol, horizon, price0, price1, pct, direction FROM outcomes WHERE article_id IN ({placeholders})",
-            art_ids
-        ).fetchall()
-        for o in out_rows:
-            outcomes.setdefault(o["article_id"], {})[str(o["horizon"])] = {
-                "symbol": o["symbol"], "pct": round(o["pct"], 2), "dir": o["direction"], "p0": o["price0"]
-            }
+        art_ids = [r["id"] for r in rows]
+        mkts = cfg.get("markets", {})
+        target_sym = mkts[mkt]["symbol"] if mkt in mkts else None
+        outcomes_by_art_sym = {}
+        if art_ids:
+            placeholders = ",".join("?" * len(art_ids))
+            if target_sym:
+                out_rows = db.execute(
+                    f"SELECT article_id, symbol, horizon, price0, price1, pct, direction FROM outcomes WHERE symbol=? AND article_id IN ({placeholders})",
+                    [target_sym] + art_ids
+                ).fetchall()
+            else:
+                out_rows = db.execute(
+                    f"SELECT article_id, symbol, horizon, price0, price1, pct, direction FROM outcomes WHERE article_id IN ({placeholders})",
+                    art_ids
+                ).fetchall()
+            for o in out_rows:
+                outcomes_by_art_sym.setdefault((o["article_id"], o["symbol"]), {})[str(o["horizon"])] = {
+                    "symbol": o["symbol"], "pct": round(o["pct"], 2), "dir": o["direction"], "p0": o["price0"]
+                }
 
-    data = []
-    for r in rows:
-        data.append({
-            "id": r["id"],
-            "url": r["url"],
-            "publisher": r["publisher"],
-            "title": r["title"],
-            "summary": (r["summary"] or "")[:250],
-            "published": r["published_utc"],
-            "ts": r["ts"],
-            "relevant": bool(r["relevant"]),
-            "score": round(r["score"], 3) if r["score"] is not None else 0.0,
-            "relevancy": round(r["relevancy"], 3) if r["relevancy"] is not None else 0.0,
-            "source_score": round(r["source_score"], 3) if r["source_score"] is not None else 0.0,
-            "buzz": round(r["buzz"], 3) if r["buzz"] is not None else 0.0,
-            "direction": r["direction"] or "",
-            "market_tag": r["market_tag"] or "macro",
-            "event_utc": r["event_utc"],
-            "event_clue": r["event_clue"],
-            "event_lag_hours": round(r["event_lag_hours"], 1) if r["event_lag_hours"] is not None else None,
-            "body_status": r["body_status"] or ("has_body" if r["body_len"] else "no_body"),
-            "outcomes": outcomes.get(r["id"], {})
-        })
+        data = []
+        for r in rows:
+            aid = r["id"]
+            if target_sym:
+                art_out = outcomes_by_art_sym.get((aid, target_sym), {})
+            else:
+                tags = [t for t in (r["market_tag"] or "").split("|") if t in mkts]
+                cand_syms = [mkts[t]["symbol"] for t in tags] + [v["symbol"] for v in mkts.values()]
+                chosen_sym = next((s for s in cand_syms if (aid, s) in outcomes_by_art_sym), None)
+                if chosen_sym is None:
+                    chosen_sym = next((s for (a2, s) in outcomes_by_art_sym if a2 == aid), None)
+                art_out = outcomes_by_art_sym.get((aid, chosen_sym), {}) if chosen_sym else {}
+            data.append({
+                "id": r["id"],
+                "url": r["url"],
+                "publisher": r["publisher"],
+                "title": r["title"],
+                "summary": (r["summary"] or "")[:250],
+                "published": r["published_utc"],
+                "ts": r["ts"],
+                "relevant": bool(r["relevant"]),
+                "score": round(r["score"], 3) if r["score"] is not None else 0.0,
+                "relevancy": round(r["relevancy"], 3) if r["relevancy"] is not None else 0.0,
+                "source_score": round(r["source_score"], 3) if r["source_score"] is not None else 0.0,
+                "buzz": round(r["buzz"], 3) if r["buzz"] is not None else 0.0,
+                "direction": r["direction"] or "",
+                "market_tag": r["market_tag"] or "macro",
+                "event_utc": r["event_utc"],
+                "event_clue": r["event_clue"],
+                "event_lag_hours": round(r["event_lag_hours"], 1) if r["event_lag_hours"] is not None else None,
+                "body_status": r["body_status"] or ("has_body" if r["body_len"] else "no_body"),
+                "outcomes": art_out
+            })
 
-    return {
-        "total": total,
-        "page": page,
-        "page_size": page_size,
-        "total_pages": (total + page_size - 1) // page_size if total > 0 else 1,
-        "rows": data
-    }
+        return {
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": (total + page_size - 1) // page_size if total > 0 else 1,
+            "rows": data
+        }
+    finally:
+        db.close()
 
 
 def api_top(q):
-    hours = float(q.get("hours", ["24"])[0])
-    n = int(q.get("n", ["100"])[0])
+    hours = _q_float(q, "hours", 24.0)
+    n = _q_int(q, "n", 100)
     mkt = q.get("market", ["all"])[0]
     cfg, db = load_config(), open_db()
-    now = time.time()
-    rows = [r for r in all_rows(db, cfg) if hours <= 0 or r["ts"] >= now - hours * 3600]
-    if mkt != "all":
-        rows = [r for r in rows if r["market_tag"] and (mkt in r["market_tag"].split("|") or r["market_tag"] == "macro")]
-    if not rows:
-        return []
-    stories, _ = annotate(rows, cfg)
-    outs = load_outcomes(db)
-    res = []
-    for st in sorted(stories, key=lambda s: -s["score"])[:n]:
-        r = st["best"]
-        res.append({
-            "score": st["score"],
-            "repeat": st["repeat"],
-            "sources": st["repeat_sources"],
-            "relevant": bool(r["relevant"]),
-            "direction": r["direction"] or "",
-            "market_tag": r["market_tag"] or "macro",
-            "publisher": r["publisher"],
-            "title": r["title"],
-            "url": r["url"],
-            "published": r["published_utc"],
-            "event_utc": r["event_utc"] if "event_utc" in r.keys() and r["event_utc"] else "",
-            "event_clue": r["event_clue"] if "event_clue" in r.keys() and r["event_clue"] else "",
-            "event_lag_hours": round(r["event_lag_hours"], 1) if "event_lag_hours" in r.keys() and r["event_lag_hours"] is not None else None,
-            "also": st["also"],
-            "out": {
-                str(h): {"pct": round(outs[(r["id"], h)][0], 2), "dir": outs[(r["id"], h)][1]}
-                for h in cfg["horizons_hours"]
-                if (r["id"], h) in outs
-            },
-        })
-    return res
+    try:
+        now = time.time()
+        rows = [r for r in all_rows(db, cfg) if hours <= 0 or r["ts"] >= now - hours * 3600]
+        if mkt != "all":
+            rows = [r for r in rows if not r["market_tag"] or r["market_tag"] == "macro" or mkt in r["market_tag"].split("|")]
+        if not rows:
+            return []
+        stories, _ = annotate(rows, cfg)
+        mkts = cfg.get("markets", {})
+        sym = mkts[mkt]["symbol"] if mkt in mkts else None
+        outs = load_outcomes(db, symbol=sym)
+        res = []
+        for st in sorted(stories, key=lambda s: -s["score"])[:n]:
+            r = st["best"]
+            res.append({
+                "score": st["score"],
+                "repeat": st["repeat"],
+                "sources": st["repeat_sources"],
+                "relevant": bool(r["relevant"]),
+                "direction": r["direction"] or "",
+                "market_tag": r["market_tag"] or "macro",
+                "publisher": r["publisher"],
+                "title": r["title"],
+                "url": r["url"],
+                "published": r["published_utc"],
+                "event_ts": r["event_ts"] if "event_ts" in r.keys() else None,
+                "event_utc": r["event_utc"] if "event_utc" in r.keys() and r["event_utc"] else "",
+                "event_clue": r["event_clue"] if "event_clue" in r.keys() and r["event_clue"] else "",
+                "event_lag_hours": round(r["event_lag_hours"], 1) if "event_lag_hours" in r.keys() and r["event_lag_hours"] is not None else None,
+                "also": st["also"],
+                "out": {
+                    str(h): {"pct": round(outs[(r["id"], h)][0], 2), "dir": outs[(r["id"], h)][1]}
+                    for h in cfg["horizons_hours"]
+                    if (r["id"], h) in outs
+                },
+            })
+        return res
+    finally:
+        db.close()
 
 
 def api_candles(q):
-    hours = float(q.get("hours", ["72"])[0])
+    hours = _q_float(q, "hours", 72.0)
     sym = q.get("symbol", ["BTCIRT"])[0]
     cfg, db = load_config(), open_db()
-    now = time.time()
-    t_min = (now - hours * 3600) if hours > 0 else 0
-    rows = db.execute(
-        "SELECT ts, o, c FROM candles WHERE symbol=? AND ts >= ? ORDER BY ts ASC",
-        (sym, int(t_min)),
-    ).fetchall()
+    try:
+        now = time.time()
+        t_min = (now - hours * 3600) if hours > 0 else 0
+        rows = db.execute(
+            "SELECT ts, o, c FROM candles WHERE symbol=? AND ts >= ? ORDER BY ts ASC",
+            (sym, int(t_min)),
+        ).fetchall()
 
-    # Determine market key and resolution
-    mkts = cfg.get("markets", {})
-    m_key = "btc"
-    res_val = 900
-    for k, v in mkts.items():
-        if v.get("symbol") == sym or v.get("daily_symbol") == sym:
-            m_key = k
-            res_str = v.get("resolution", "15")
-            res_val = 86400 if res_str.upper().endswith("D") else int(res_str) * 60
-            break
+        # Determine market key and resolution
+        mkts = cfg.get("markets", {})
+        m_key = "btc"
+        res_val = 900
+        for k, v in mkts.items():
+            if v.get("symbol") == sym or v.get("daily_symbol") == sym:
+                m_key = k
+                res_str = v.get("resolution", "15")
+                res_val = 86400 if res_str.upper().endswith("D") else int(res_str) * 60
+                break
 
-    # Find relevant news in this time window
-    news_rows = db.execute(
-        "SELECT id, title, publisher, url, published_utc, ts, event_ts, event_clue, event_lag_hours, score, direction "
-        "FROM articles WHERE relevant=1 AND ts >= ? AND "
-        "(market_tag LIKE '%' || ? || '%' OR market_tag='macro' OR market_tag='') "
-        "ORDER BY ts ASC",
-        (int(t_min - res_val), m_key)
-    ).fetchall()
+        # Find relevant news in this time window
+        news_rows = db.execute(
+            "SELECT id, title, publisher, url, published_utc, ts, event_ts, event_clue, event_lag_hours, score, direction "
+            "FROM articles WHERE relevant=1 AND ts >= ? AND "
+            "('|' || COALESCE(market_tag, '') || '|' LIKE '%|' || ? || '|%' OR market_tag='macro' OR market_tag='' OR market_tag IS NULL) "
+            "ORDER BY ts ASC",
+            (int(t_min - res_val), m_key)
+        ).fetchall()
 
-    candle_news = {}
-    for nr in news_rows:
-        eff_ts = nr["event_ts"] if nr["event_ts"] else nr["ts"]
-        if not eff_ts:
-            continue
-        c_ts = eff_ts - (eff_ts % res_val)
-        candle_news.setdefault(c_ts, []).append({
-            "id": nr["id"],
-            "title": nr["title"],
-            "publisher": nr["publisher"],
-            "url": nr["url"],
-            "published": nr["published_utc"],
-            "event_clue": nr["event_clue"] if nr["event_clue"] else "",
-            "event_lag_hours": round(nr["event_lag_hours"], 1) if nr["event_lag_hours"] is not None else None,
-            "direction": nr["direction"] or "",
-            "score": round(nr["score"] or 0.0, 2)
-        })
+        candle_news = {}
+        for nr in news_rows:
+            eff_ts = nr["event_ts"] if nr["event_ts"] else nr["ts"]
+            if not eff_ts:
+                continue
+            c_ts = eff_ts - (eff_ts % res_val)
+            candle_news.setdefault(c_ts, []).append({
+                "id": nr["id"],
+                "title": nr["title"],
+                "publisher": nr["publisher"],
+                "url": nr["url"],
+                "published": nr["published_utc"],
+                "event_clue": nr["event_clue"] if nr["event_clue"] else "",
+                "event_lag_hours": round(nr["event_lag_hours"], 1) if nr["event_lag_hours"] is not None else None,
+                "direction": nr["direction"] or "",
+                "score": round(nr["score"] or 0.0, 2)
+            })
 
-    out = []
-    for r in rows:
-        c_ts = r["ts"]
-        n_items = candle_news.get(c_ts, [])
-        if not n_items:
-            for k_ts, items in candle_news.items():
-                if abs(k_ts - c_ts) < res_val:
-                    n_items = items
-                    break
-        out.append({
-            "ts": r["ts"],
-            "open": r["o"],
-            "close": r["c"],
-            "high": max(r["o"], r["c"]),
-            "low": min(r["o"], r["c"]),
-            "news": n_items
-        })
-    return out
+        out = []
+        for r in rows:
+            c_ts = r["ts"]
+            n_items = candle_news.get(c_ts, [])
+            if not n_items:
+                for k_ts, items in candle_news.items():
+                    if abs(k_ts - c_ts) < res_val:
+                        n_items = items
+                        break
+            out.append({
+                "ts": r["ts"],
+                "open": r["o"],
+                "close": r["c"],
+                "high": max(r["o"], r["c"]),
+                "low": min(r["o"], r["c"]),
+                "news": n_items
+            })
+        return out
+    finally:
+        db.close()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -380,7 +441,11 @@ class Handler(BaseHTTPRequestHandler):
         if not self._host_ok() or self.headers.get("X-UI") != "1":
             return self._send(403, "forbidden", "text/plain")
         try:
-            data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            try:
+                clen = max(0, int(self.headers.get("Content-Length") or 0))
+            except ValueError:
+                return self._send(400, "invalid Content-Length", "text/plain")
+            data = json.loads(self.rfile.read(clen) or b"{}")
             out = run_job(str(data.get("cmd", "")), data.get("args") or {})
             self._send(200, json.dumps({"output": out}))
         except Exception as e:
@@ -411,10 +476,10 @@ PAGE = r"""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>News → Price Prediction Tracker</title>
 <style>
-:root{--bg:#fafaf9;--fg:#1c1b19;--mut:#6b6a66;--card:#fff;--line:#e4e2dc;--acc:#2b5fd9;
+:root{--bg:#fafaf9;--fg:#1c1b19;--mut:#6b6a66;--card:#fff;--line:#e4e2dc;--acc:#2b5fd9;--pri:var(--acc);
 --up:#13734a;--upbg:#e0f3e9;--dn:#a3262a;--dnbg:#fbe4e4;--fl:#555;--flbg:#ebebe8;--pred:#7c3aed;--predbg:#f3e8ff}
 @media (prefers-color-scheme:dark){:root{--bg:#161614;--fg:#ecebe6;--mut:#9a988f;--card:#1f1f1c;
---line:#33332f;--acc:#7ea2ff;--up:#6fd9a3;--upbg:#173a2a;--dn:#ff9a9d;--dnbg:#43201f;--fl:#bbb;--flbg:#2c2c29;--pred:#c084fc;--predbg:#2e1065}}
+--line:#33332f;--acc:#7ea2ff;--pri:var(--acc);--up:#6fd9a3;--upbg:#173a2a;--dn:#ff9a9d;--dnbg:#43201f;--fl:#bbb;--flbg:#2c2c29;--pred:#c084fc;--predbg:#2e1065}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,-apple-system,sans-serif}
 header{padding:16px 20px 0;max-width:1150px;margin:0 auto}
@@ -759,6 +824,15 @@ function el(tag,cls,text){
  if(text!==undefined)e.textContent=text;return e;
 }
 
+function escHtml(s){
+ return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+
+function safeUrl(u){
+ const s=String(u||'').trim();
+ return /^https?:\/\//i.test(s) ? escHtml(s) : '#';
+}
+
 // Nav Tab Switching
 $$('#nav button').forEach(b=>b.onclick=()=>{
  $$('#nav button').forEach(x=>x.classList.toggle('on',x===b));
@@ -919,6 +993,9 @@ async function loadCandles(){
    $('#ch-hover-info').textContent='No price candles stored for this window.';
    $('#candle-chart').replaceChildren();
    $('#candle-table-box').replaceChildren();
+   $('#pred-banner').style.display='none';
+   $('#pred-drivers-box').style.display='none';
+   $('#candle-selected-news').style.display='none';
    return;
   }
   
@@ -926,6 +1003,7 @@ async function loadCandles(){
    await fetchAndAttachPredictions(sym);
   } else {
    $('#pred-banner').style.display='none';
+   $('#pred-drivers-box').style.display='none';
   }
   
   const displayData=getChartDataset();
@@ -1221,15 +1299,15 @@ function renderInteractiveChart(data){
       `<button class="act" onclick="$('#candle-selected-news').style.display='none'" style="padding:2px 8px;font-size:11px;">✕ Close</button>`+
       `</div>`;
      d.news.forEach(n=>{
-      const ev=n.event_clue ? `<span class="badge event-time">🕒 Event: ${n.event_clue}</span>` : '';
-      const dir=n.direction ? `<span class="badge ${n.direction}">headline: ${n.direction}</span>` : '';
+      const ev=n.event_clue ? `<span class="badge event-time">🕒 Event: ${escHtml(n.event_clue)}</span>` : '';
+      const dir=n.direction ? `<span class="badge ${escHtml(n.direction)}">headline: ${escHtml(n.direction)}</span>` : '';
       html+=`<div style="background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-bottom:6px;">`+
-       `<div style="font-weight:600;"><a href="${n.url}" target="_blank" rel="noopener noreferrer" style="color:var(--fg);">${n.title}</a></div>`+
+       `<div style="font-weight:600;"><a href="${safeUrl(n.url)}" target="_blank" rel="noopener noreferrer" style="color:var(--fg);">${escHtml(n.title)}</a></div>`+
        `<div style="font-size:12px;color:var(--mut);margin-top:4px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">`+
-       `<span>${n.publisher}</span>`+
-       `<span>Published: ${n.published ? n.published.replace('T',' ').slice(0,16)+' UTC' : ''}</span>`+
+       `<span>${escHtml(n.publisher)}</span>`+
+       `<span>Published: ${n.published ? escHtml(n.published.replace('T',' ').slice(0,16))+' UTC' : ''}</span>`+
        `${dir} ${ev}`+
-       `<span style="margin-left:auto;">Relevancy: <b>${n.score}</b></span>`+
+       `<span style="margin-left:auto;">Relevancy: <b>${escHtml(n.score)}</b></span>`+
        `</div></div>`;
      });
      cBox.innerHTML=html;
@@ -1251,10 +1329,10 @@ function renderInteractiveChart(data){
  chY.setAttribute('opacity','0'); chY.setAttribute('x1',padL); chY.setAttribute('x2',w-padR);
  svg.appendChild(chY);
 
- // Interactive Hover Layer
+ // Interactive Hover Layer (kept to chartH so news badges below remain clickable)
  const overlay=document.createElementNS('http://www.w3.org/2000/svg','rect');
  overlay.setAttribute('x',padL); overlay.setAttribute('y',padT);
- overlay.setAttribute('width',chartW); overlay.setAttribute('height',chartH+50);
+ overlay.setAttribute('width',chartW); overlay.setAttribute('height',chartH);
  overlay.setAttribute('fill','transparent');
  svg.appendChild(overlay);
 
@@ -1287,10 +1365,10 @@ function renderInteractiveChart(data){
    newsBox = `<div style="margin-top:6px;padding-top:6px;border-top:1px dashed var(--line);max-width:300px;">`+
     `<div style="font-weight:700;color:var(--pred);font-size:11px;margin-bottom:3px;">📰 News Event Catalyst (${d.news.length}):</div>`;
    d.news.slice(0, 2).forEach(n => {
-    const ev = n.event_clue ? `<span class="badge event-time" style="font-size:9px;">🕒 ${n.event_clue}</span>` : '';
-    const dir = n.direction ? `<span class="badge ${n.direction}" style="font-size:9px;">${n.direction}</span>` : '';
+    const ev = n.event_clue ? `<span class="badge event-time" style="font-size:9px;">🕒 ${escHtml(n.event_clue)}</span>` : '';
+    const dir = n.direction ? `<span class="badge ${escHtml(n.direction)}" style="font-size:9px;">${escHtml(n.direction)}</span>` : '';
     newsBox += `<div style="font-size:11px;margin-bottom:3px;line-height:1.3;">`+
-     `<b>[${n.publisher}]</b> ${n.title.slice(0, 60)} ${dir} ${ev}</div>`;
+     `<b>[${escHtml(n.publisher)}]</b> ${escHtml((n.title||'').slice(0, 60))} ${dir} ${ev}</div>`;
    });
    newsBox += `<div style="font-size:10px;color:var(--mut);">Click candle for full story</div></div>`;
   }
@@ -1298,17 +1376,17 @@ function renderInteractiveChart(data){
   if(d.is_pred){
    let predInfo=`<span class="badge pred">🔮 PREDICTED +${d.horizon}h</span> &nbsp; `+
     `Time: <b>${dateStr}</b> · Target Close: <b>${Math.round(d.close).toLocaleString()}</b> · `+
-    `Forecast: <b style="color:${deltaClr}">${d.direction} (${delta>0?'+':''}${delta}%)</b>`;
+    `Forecast: <b style="color:${deltaClr}">${escHtml(d.direction)} (${delta>0?'+':''}${delta}%)</b>`;
    if(PREDICTION_INFO && PREDICTION_INFO.key_drivers && PREDICTION_INFO.key_drivers.length > 0){
     const kd=PREDICTION_INFO.key_drivers[0];
-    predInfo += ` · <span style="color:var(--pred);">Derived from: <b>[${kd.publisher}]</b> ${kd.title.slice(0, 40)}…</span>`;
+    predInfo += ` · <span style="color:var(--pred);">Derived from: <b>[${escHtml(kd.publisher)}]</b> ${escHtml((kd.title||'').slice(0, 40))}…</span>`;
    }
    $('#ch-hover-info').innerHTML=predInfo;
    tooltip.innerHTML=`<div style="font-weight:700;color:var(--pred);margin-bottom:4px;">🔮 Forecast Candle (+${d.horizon}h)</div>
     <div>Time: <b>${dateStr}</b></div>
     <div>Expected Close: <b>${Math.round(d.close).toLocaleString()}</b></div>
-    <div>Signal: <b style="color:${deltaClr}">${d.direction} (${delta>0?'+':''}${delta}%)</b></div>
-    <div style="color:var(--mut);">Confidence: ${d.confidence||'MODERATE'}</div>
+    <div>Signal: <b style="color:${deltaClr}">${escHtml(d.direction)} (${delta>0?'+':''}${delta}%)</b></div>
+    <div style="color:var(--mut);">Confidence: ${escHtml(d.confidence||'MODERATE')}</div>
     ${newsBox}`;
   } else {
    let histInfo=`Date: <b>${dateStr}</b> · `+
@@ -1318,7 +1396,7 @@ function renderInteractiveChart(data){
    if(d.news && d.news.length > 0){
     const tn=d.news[0];
     const more=d.news.length > 1 ? ` (+${d.news.length-1})` : '';
-    histInfo += ` · <span style="color:var(--pred);font-weight:600;">📰 [${tn.publisher}] ${tn.title.slice(0, 45)}…${more}</span>`;
+    histInfo += ` · <span style="color:var(--pred);font-weight:600;">📰 [${escHtml(tn.publisher)}] ${escHtml((tn.title||'').slice(0, 45))}…${more}</span>`;
    }
    $('#ch-hover-info').innerHTML=histInfo;
    tooltip.innerHTML=`<div style="color:var(--mut);margin-bottom:3px;">${dateStr}</div>
@@ -1335,104 +1413,6 @@ function renderInteractiveChart(data){
  };
 
  overlay.onclick=(e)=>{
-
-  const rect=svg.getBoundingClientRect();
-
-  const mx=e.clientX-rect.left;
-
-  const idx=Math.min(data.length-1, Math.max(0, Math.floor((mx-padL)/step)));
-
-  const d=data[idx];
-
-  if(!d) return;
-
-  const cBox=$('#candle-selected-news');
-
-  if(d.news && d.news.length > 0){
-
-   cBox.style.display='block';
-
-   let html=`<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">`+
-
-    `<div style="font-weight:700;font-size:13px;color:var(--pred);">📰 News Catalyst for Candle at ${new Date(d.ts*1000).toISOString().replace('T',' ').slice(0,16)} UTC:</div>`+
-
-    `<button class="act" onclick="$('#candle-selected-news').style.display='none'" style="padding:2px 8px;font-size:11px;">✕ Close</button>`+
-
-    `</div>`;
-
-   d.news.forEach(n => {
-
-    const ev = n.event_clue ? `<span class="badge event-time">🕒 Event: ${n.event_clue}</span>` : '';
-
-    const dir = n.direction ? `<span class="badge ${n.direction}">headline: ${n.direction}</span>` : '';
-
-    html += `<div style="background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-bottom:6px;">`+
-
-     `<div style="font-weight:600;"><a href="${n.url}" target="_blank" rel="noopener noreferrer" style="color:var(--fg);">${n.title}</a></div>`+
-
-     `<div style="font-size:12px;color:var(--mut);margin-top:4px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">`+
-
-     `<span>${n.publisher}</span>`+
-
-     `<span>${n.published ? n.published.replace('T',' ').slice(0,16)+' UTC' : ''}</span>`+
-
-     `${dir} ${ev}`+
-
-     `<span style="margin-left:auto;">Relevancy: <b>${n.score}</b></span>`+
-
-     `</div></div>`;
-
-   });
-
-   cBox.innerHTML=html;
-
-   cBox.scrollIntoView({behavior:'smooth', block:'nearest'});
-
-  } else if(d.is_pred && PREDICTION_INFO && PREDICTION_INFO.key_drivers && PREDICTION_INFO.key_drivers.length > 0){
-
-   cBox.style.display='block';
-
-   let html=`<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">`+
-
-    `<div style="font-weight:700;font-size:13px;color:var(--pred);">🔮 News Driving Forecast (+${d.horizon}h):</div>`+
-
-    `<button class="act" onclick="$('#candle-selected-news').style.display='none'" style="padding:2px 8px;font-size:11px;">✕ Close</button>`+
-
-    `</div>`;
-
-   PREDICTION_INFO.key_drivers.forEach(n => {
-
-    const ev = n.event_clue ? `<span class="badge event-time">🕒 Event: ${n.event_clue}</span>` : '';
-
-    html += `<div style="background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-bottom:6px;">`+
-
-     `<div style="font-weight:600;"><a href="${n.url}" target="_blank" rel="noopener noreferrer" style="color:var(--fg);">${n.title}</a></div>`+
-
-     `<div style="font-size:12px;color:var(--mut);margin-top:4px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">`+
-
-     `<span>${n.publisher}</span>`+
-
-     `<span>Signal: <b>${n.direction} (${n.pct>0?'+':''}${n.pct}%)</b></span>`+
-
-     `${ev}`+
-
-     `<span style="margin-left:auto;">Score: <b>${n.score}</b></span>`+
-
-     `</div></div>`;
-
-   });
-
-   cBox.innerHTML=html;
-
-   cBox.scrollIntoView({behavior:'smooth', block:'nearest'});
-
-  }
-
- };
-
-
-
- overlay.onclick=(e)=>{
   const rect=svg.getBoundingClientRect();
   const mx=e.clientX-rect.left;
   const idx=Math.min(data.length-1, Math.max(0, Math.floor((mx-padL)/step)));
@@ -1446,15 +1426,15 @@ function renderInteractiveChart(data){
     `<button class="act" onclick="$('#candle-selected-news').style.display='none'" style="padding:2px 8px;font-size:11px;">✕ Close</button>`+
     `</div>`;
    d.news.forEach(n => {
-    const ev = n.event_clue ? `<span class="badge event-time">🕒 Event: ${n.event_clue}</span>` : '';
-    const dir = n.direction ? `<span class="badge ${n.direction}">headline: ${n.direction}</span>` : '';
+    const ev = n.event_clue ? `<span class="badge event-time">🕒 Event: ${escHtml(n.event_clue)}</span>` : '';
+    const dir = n.direction ? `<span class="badge ${escHtml(n.direction)}">headline: ${escHtml(n.direction)}</span>` : '';
     html += `<div style="background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-bottom:6px;">`+
-     `<div style="font-weight:600;"><a href="${n.url}" target="_blank" rel="noopener noreferrer" style="color:var(--fg);">${n.title}</a></div>`+
+     `<div style="font-weight:600;"><a href="${safeUrl(n.url)}" target="_blank" rel="noopener noreferrer" style="color:var(--fg);">${escHtml(n.title)}</a></div>`+
      `<div style="font-size:12px;color:var(--mut);margin-top:4px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">`+
-     `<span>${n.publisher}</span>`+
-     `<span>${n.published ? n.published.replace('T',' ').slice(0,16)+' UTC' : ''}</span>`+
+     `<span>${escHtml(n.publisher)}</span>`+
+     `<span>${n.published ? escHtml(n.published.replace('T',' ').slice(0,16))+' UTC' : ''}</span>`+
      `${dir} ${ev}`+
-     `<span style="margin-left:auto;">Relevancy: <b>${n.score}</b></span>`+
+     `<span style="margin-left:auto;">Relevancy: <b>${escHtml(n.score)}</b></span>`+
      `</div></div>`;
    });
    cBox.innerHTML=html;
@@ -1466,14 +1446,14 @@ function renderInteractiveChart(data){
     `<button class="act" onclick="$('#candle-selected-news').style.display='none'" style="padding:2px 8px;font-size:11px;">✕ Close</button>`+
     `</div>`;
    PREDICTION_INFO.key_drivers.forEach(n => {
-    const ev = n.event_clue ? `<span class="badge event-time">🕒 Event: ${n.event_clue}</span>` : '';
+    const ev = n.event_clue ? `<span class="badge event-time">🕒 Event: ${escHtml(n.event_clue)}</span>` : '';
     html += `<div style="background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-bottom:6px;">`+
-     `<div style="font-weight:600;"><a href="${n.url}" target="_blank" rel="noopener noreferrer" style="color:var(--fg);">${n.title}</a></div>`+
+     `<div style="font-weight:600;"><a href="${safeUrl(n.url)}" target="_blank" rel="noopener noreferrer" style="color:var(--fg);">${escHtml(n.title)}</a></div>`+
      `<div style="font-size:12px;color:var(--mut);margin-top:4px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">`+
-     `<span>${n.publisher}</span>`+
-     `<span>Signal: <b>${n.direction} (${n.pct>0?'+':''}${n.pct}%)</b></span>`+
+     `<span>${escHtml(n.publisher)}</span>`+
+     `<span>Signal: <b>${escHtml(n.direction)} (${n.pct>0?'+':''}${n.pct}%)</b></span>`+
      `${ev}`+
-     `<span style="margin-left:auto;">Score: <b>${n.score}</b></span>`+
+     `<span style="margin-left:auto;">Score: <b>${escHtml(n.score)}</b></span>`+
      `</div></div>`;
    });
    cBox.innerHTML=html;
@@ -1934,13 +1914,13 @@ async function runVisualBacktest(){
 
      // Strong Signal
      const cStrong = el('div', 'kpi-card');
-     const vStrong = el('div', 'kpi-val', hz.strong_accuracy.toFixed(1) + '%'); vStrong.style.color = 'var(--pri)';
+     const vStrong = el('div', 'kpi-val', hz.strong_accuracy != null ? hz.strong_accuracy.toFixed(1) + '%' : '—'); vStrong.style.color = 'var(--pri)';
      cStrong.append(vStrong, el('div', 'kpi-lbl', `Strong Signals (${hz.strong_calls})`));
      kpiGrid.append(cStrong);
 
      // Headline Sentiment
      const cSent = el('div', 'kpi-card');
-     const vSent = el('div', 'kpi-val', hz.sentiment_accuracy.toFixed(1) + '%');
+     const vSent = el('div', 'kpi-val', hz.sentiment_accuracy != null ? hz.sentiment_accuracy.toFixed(1) + '%' : '—');
      cSent.append(vSent, el('div', 'kpi-lbl', `Headline Sentiment (${hz.sentiment_calls})`));
      kpiGrid.append(cSent);
 
@@ -2000,7 +1980,9 @@ async function loadDatabase(){
   DB_TOTAL_PAGES = res.total_pages || 1;
   DB_PAGE = res.page;
 
-  $('#db-records-info').textContent = `Showing ${(res.page - 1) * res.page_size + 1}-${Math.min(res.page * res.page_size, res.total)} of ${res.total.toLocaleString()} articles`;
+  $('#db-records-info').textContent = res.total === 0
+   ? 'Showing 0-0 of 0 articles'
+   : `Showing ${(res.page - 1) * res.page_size + 1}-${Math.min(res.page * res.page_size, res.total)} of ${res.total.toLocaleString()} articles`;
   $('#db-page-summary').textContent = `Page ${res.page} of ${DB_TOTAL_PAGES}`;
   $('#db-curr-page-num').textContent = String(res.page);
   $('#db-jump-page').max = DB_TOTAL_PAGES;
@@ -2288,6 +2270,7 @@ loadCandles();
 setInterval(loadTicker, 30000);
 </script></body></html>
 """
+
 
 
 if __name__ == "__main__":
